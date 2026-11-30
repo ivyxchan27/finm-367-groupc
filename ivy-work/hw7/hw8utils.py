@@ -80,3 +80,155 @@ def captioned(df, caption, precision = 4):
             .set_caption(caption)
             .format(precision = precision)
             .set_table_styles([{"selector": "caption", "props": "caption-side: top; font-weight: bold; font-size: 1.1em; text-align: left; padding-bottom: 6px;"}]))
+
+
+# ---------------------------------------------------------------------------
+# Forecasting with LFPMs helpers
+# ---------------------------------------------------------------------------
+
+def rolling_lfpm(rets, factors, window = 60):
+    """
+    Rolling-window OLS of every asset on the factors (with an intercept), estimated jointly.
+
+    Args:
+    - rets (pd.DataFrame): asset excess returns, one column per asset
+    - factors (pd.DataFrame): factor excess returns on the same dates
+    - window (int): number of months in each estimation window
+
+    Returns (dict of pd.DataFrame): {"Alpha": ..., factor: ...}, each indexed by the window's last
+    month t (so it uses only data through t), one column per asset
+    """
+    X = sm.add_constant(factors).to_numpy()
+    Y = rets.to_numpy()
+    names = ["Alpha"] + list(factors.columns)
+    params = {name: {} for name in names}
+    for end in range(window, len(rets) + 1):
+        coefs = np.linalg.lstsq(X[end - window:end], Y[end - window:end], rcond = None)[0]
+        t = rets.index[end - 1]
+        for k, name in enumerate(names):
+            params[name][t] = coefs[k]
+    return {name: pd.DataFrame(params[name], index = rets.columns).T for name in names}
+
+
+def lfpm_forecast(params, factor_fcst, include_alpha = False):
+    """
+    Forecast of r_{t+1} = (alpha_t +) beta_t' x_{t+1}, using betas estimated through t.
+
+    Args:
+    - params (dict of pd.DataFrame): output of rolling_lfpm, indexed by estimation month t
+    - factor_fcst (pd.DataFrame): factor values to plug in, indexed by the forecast month t+1
+    - include_alpha (bool): add the rolling intercept to the forecast
+
+    Returns (pd.DataFrame): forecasts indexed by the month being forecast (t+1), one column per asset
+    """
+    #lag the parameters one month so row t+1 holds the betas estimated through t
+    fcst = sum(params[k].shift().mul(factor_fcst[k], axis = 0) for k in factor_fcst.columns)
+    if include_alpha:
+        fcst = fcst + params["Alpha"].shift()
+    return fcst.dropna(how = "all")
+
+
+def ts_ic(fcst, rets, method = "pearson"):
+    """Time-series IC: correlation over time between each asset's forecast and realized return."""
+    return fcst.corrwith(rets.loc[fcst.index], method = method)
+
+
+def cs_ic(fcst, rets, method = "pearson"):
+    """Cross-sectional IC: correlation across assets between forecasts and realized returns, each month."""
+    return fcst.corrwith(rets.loc[fcst.index], axis = 1, method = method)
+
+
+def forecast_r2(rets, fcst, null):
+    """
+    Forecast R-squared of each asset relative to a null forecast, over identical dates.
+
+    R^2_i = 1 - sum_t (r_{t+1} - f_t)^2 / sum_t (r_{t+1} - null_t)^2
+    """
+    rets = rets.loc[fcst.index]
+    return 1 - ((rets - fcst) ** 2).sum() / ((rets - null.loc[fcst.index]) ** 2).sum()
+
+
+def relative_weights(fcst):
+    """Demeaned forecasts scaled to gross weight 2 (net weight 0) each month."""
+    d = fcst.sub(fcst.mean(axis = 1), axis = 0)
+    return 2 * d.div(d.abs().sum(axis = 1), axis = 0)
+
+
+def portfolio_returns(weights, rets):
+    """Excess return of the portfolio: sum_i w_{i,t} r^i_{t+1}, with weights dated by the return month."""
+    return (weights * rets.loc[weights.index]).sum(axis = 1)
+
+
+def turnover(weights):
+    """One-way turnover each month, 0.5 * sum_i |w_t - w_{t-1}|, starting from zero positions."""
+    return 0.5 * weights.diff().fillna(weights).abs().sum(axis = 1)
+
+
+def turnover_limited(target, budget = 0.10):
+    """
+    Trade toward the target weights by the largest fraction lambda in [0, 1] meeting a turnover budget.
+
+    w_t = w_{t-1} + lambda_t (w*_t - w_{t-1}),  0.5 * sum_i |w_t - w_{t-1}| <= budget
+
+    Args:
+    - target (pd.DataFrame): desired weights w*_t, one column per asset
+    - budget (float): maximum one-way turnover per month
+
+    Returns (pd.DataFrame, pd.Series): implemented weights and lambda_t
+    """
+    w_prev = np.zeros(target.shape[1])
+    weights, lambdas = [], []
+    for w_star in target.to_numpy():
+        gap = 0.5 * np.abs(w_star - w_prev).sum()
+        lam = 1.0 if gap <= budget else budget / gap
+        w_prev = w_prev + lam * (w_star - w_prev)
+        weights.append(w_prev)
+        lambdas.append(lam)
+    return (pd.DataFrame(weights, index = target.index, columns = target.columns),
+            pd.Series(lambdas, index = target.index, name = "lambda"))
+
+
+def crsp_oracle_forecasts(crsp, factors, rf, start, end, n_stocks = 500, window = 60):
+    """
+    Four-factor oracle forecasts for the largest eligible CRSP stocks each month.
+
+    Each forecast month m selects the n_stocks largest stocks by month m-1 mktcap among those with
+    positive m-1 prc and mktcap, exchcd in (1, 2, 3), missing m-1 dlstcd and `window` complete excess
+    returns over m-window..m-1. Betas come from that window (with an intercept, which is dropped).
+
+    Args:
+    - crsp (pd.DataFrame): long CRSP data with permno, date, ret, mktcap, prc, exchcd, dlstcd
+    - factors (pd.DataFrame): factor excess returns, indexed by month-end
+    - rf (pd.Series): risk-free rate, indexed by month-end
+    - start, end (str): first and last forecast months
+    - n_stocks (int): number of stocks selected each month
+    - window (int): number of months in each beta estimation window
+
+    Returns (pd.DataFrame): long table of date (forecast month), permno, forecast, realized excess return
+    and rf, where realized is NaN if the selected stock's return is missing
+    """
+    crsp = crsp.assign(date = pd.to_datetime(crsp["date"]) + pd.offsets.MonthEnd(0))
+    wide = {col: crsp.pivot_table(index = "date", columns = "permno", values = col, aggfunc = "last", dropna = False)
+            for col in ["ret", "mktcap", "prc", "exchcd", "dlstcd"]}
+    dates = factors.index
+    wide = {col: df.reindex(dates) for col, df in wide.items()}
+    xret = wide["ret"].sub(rf.reindex(dates), axis = 0)
+
+    out = []
+    for m in dates[(dates >= start) & (dates <= pd.Timestamp(end) + pd.offsets.MonthEnd(0))]:
+        i = dates.get_loc(m)
+        if i < window:
+            continue
+        prev = dates[i - 1]
+        hist = xret.iloc[i - window:i]
+        eligible = ((wide["mktcap"].loc[prev] > 0) & (wide["prc"].loc[prev] > 0)
+                    & wide["exchcd"].loc[prev].isin([1, 2, 3]) & wide["dlstcd"].loc[prev].isna()
+                    & hist.notna().all())
+        permnos = wide["mktcap"].loc[prev][eligible].nlargest(n_stocks).index
+
+        X = sm.add_constant(factors.iloc[i - window:i]).to_numpy()
+        coefs = np.linalg.lstsq(X, hist[permnos].to_numpy(), rcond = None)[0]
+        fcst = factors.loc[m].to_numpy() @ coefs[1:]
+        out.append(pd.DataFrame({"date": m, "permno": permnos, "forecast": fcst,
+                                 "realized": xret.loc[m, permnos].to_numpy(), "rf": rf.loc[m]}))
+    return pd.concat(out, ignore_index = True)
