@@ -2,6 +2,9 @@ import numpy as np
 import pandas as pd
 import statsmodels.api as sm
 
+# ---------------------------------------------------------------------------
+# LTCM Case Study helpers
+# ---------------------------------------------------------------------------
 
 def summary_stats(rets, ann = 12, quantile = 0.05):
     """
@@ -65,7 +68,7 @@ def nested_f_test(y, X_restricted, X_full):
     return pd.Series({"F-statistic": f_stat, "p-value": p_value, "Restrictions": df_diff})
 
 
-def captioned(df, caption, precision = 4):
+def captioned(df, caption, precision = 4, formats = None, row_formats = None):
     """
     Attach a bold caption above a table so it renders as part of the table in the notebook.
 
@@ -73,17 +76,21 @@ def captioned(df, caption, precision = 4):
     - df (pd.DataFrame): table to display
     - caption (str): caption shown above the table, e.g. "Table 2.7: ..."
     - precision (int): decimal places shown for float columns
+    - formats (dict): optional {column: format string} overrides, e.g. {"Mean": "{:.2%}"}
+    - row_formats (dict): optional {row: format string} overrides, for tables with statistics in rows
 
     Returns (pandas.io.formats.style.Styler): styled table with the caption
     """
-    return (df.style
-            .set_caption(caption)
-            .format(precision = precision)
-            .set_table_styles([{"selector": "caption", "props": "caption-side: top; font-weight: bold; font-size: 1.1em; text-align: left; padding-bottom: 6px;"}]))
+    styler = df.style.set_caption(caption).format(precision = precision)
+    for col, fmt in (formats or {}).items():
+        styler = styler.format(fmt, subset = [col])
+    for row, fmt in (row_formats or {}).items():
+        styler = styler.format(fmt, subset = pd.IndexSlice[[row], :])
+    return styler.set_table_styles([{"selector": "caption", "props": "caption-side: top; font-weight: bold; font-size: 1.1em; text-align: left; padding-bottom: 6px;"}])
 
 
 # ---------------------------------------------------------------------------
-# Forecasting with LFPMs helpers
+# Forecasting with LFPMs Exercise helpers
 # ---------------------------------------------------------------------------
 
 def rolling_lfpm(rets, factors, window = 60):
