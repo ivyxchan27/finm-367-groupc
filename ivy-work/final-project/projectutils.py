@@ -1,0 +1,272 @@
+import numpy as np
+import pandas as pd
+from scipy.optimize import brentq
+from scipy.stats import norm
+
+
+###
+# Section 1: pay on own P&L vs. pay on netted P&L
+###
+def expected_positive_part(mu, sigma):
+    """
+    E[max(X, 0)] for X ~ N(mu, sigma^2), i.e. sigma * [phi(s) + s * Phi(s)] with s = mu / sigma.
+
+    Args:
+    - mu (float or np.ndarray): mean of X
+    - sigma (float or np.ndarray): standard deviation of X
+
+    Returns (float or np.ndarray): expected positive part of X
+    """
+    s = mu / sigma
+    return sigma * (norm.pdf(s) + s * norm.cdf(s))
+
+
+def expected_pay(sharpe, n_pods = 36, pay_rate = 0.15, pod_vol = 0.10):
+    """
+    Expected annual pay under each contract for n_pods independent pods with Normal annual P&L.
+
+    Each pod's P&L per $1 of pod capital is N(sharpe * pod_vol, pod_vol^2). The platform holds the
+    pods with equal capital, so amounts are per $1 of platform capital (the average over pods).
+
+    Args:
+    - sharpe (float): annual Sharpe ratio S of each pod
+    - n_pods (int): number of independent pods
+    - pay_rate (float): share of positive P&L paid out
+    - pod_vol (float): annual volatility of each pod's P&L
+
+    Returns (pd.Series): expected gross P&L, own-P&L pay, netted pay, their ratio, and each pay
+    as a share of expected gross P&L
+    """
+    mu, sigma = sharpe * pod_vol, pod_vol
+    #own-P&L: each pod is paid on its own P&L, so average the per-pod expectation
+    own = pay_rate * expected_positive_part(mu, sigma)
+    #netted: the platform's P&L (average of pods) is N(mu, sigma^2 / n_pods)
+    netted = pay_rate * expected_positive_part(mu, sigma / np.sqrt(n_pods))
+    return pd.Series({"Expected Gross P&L": mu,
+                      "Own-P&L Pay": own,
+                      "Netted Pay": netted,
+                      "Own / Netted": own / netted,
+                      "Own Pay / Gross P&L": own / mu,
+                      "Netted Pay / Gross P&L": netted / mu})
+
+
+def expected_pay_table(sharpes, n_pods = 36, pay_rate = 0.15, pod_vol = 0.10):
+    """
+    Expected annual pay under each contract, from the formula, for a list of pod Sharpe ratios.
+
+    Args:
+    - sharpes (list of float): annual Sharpe ratios S to evaluate
+    - n_pods (int): number of independent pods
+    - pay_rate (float): share of positive P&L paid out
+    - pod_vol (float): annual volatility of each pod's P&L
+
+    Returns (pd.DataFrame): one row per Sharpe ratio with the columns of expected_pay, plus the
+    pay premium of own-P&L pay over netted pay (Own / Netted - 1)
+    """
+    table = pd.DataFrame({s: expected_pay(s, n_pods, pay_rate, pod_vol) for s in sharpes}).T
+    table.insert(table.columns.get_loc("Own / Netted") + 1, "Pay Premium", table["Own / Netted"] - 1)
+    table.index.name = "Pod Sharpe S"
+    return table
+
+
+def pay_ratio(sharpe, n_pods = 36, rho = 0.0):
+    """
+    Ratio of expected own-P&L pay to expected netted pay, k g(S) / g(k S) with g(s) = phi(s) + s Phi(s).
+
+    k = sqrt(N / (1 + (N - 1) rho)) is the ratio of the platform's Sharpe ratio to a pod's when every
+    pair of pods has correlation rho; with independent pods (rho = 0), k = sqrt(N). The ratio does not
+    depend on the pay rate or pod volatility.
+
+    Args:
+    - sharpe (float or np.ndarray): annual Sharpe ratio S of each pod
+    - n_pods (int): number of pods
+    - rho (float): correlation between every pair of pods' annual P&L
+
+    Returns (float or np.ndarray): own-P&L pay / netted pay
+    """
+    g = lambda s: norm.pdf(s) + s * norm.cdf(s)
+    k = np.sqrt(n_pods / (1 + (n_pods - 1) * rho))
+    return k * g(sharpe) / g(k * sharpe)
+
+
+def sharpe_for_pay_ratio(target, n_pods = 36, rho = 0.0, bracket = (1e-6, 10)):
+    """
+    Pod Sharpe ratio at which own-P&L pay is `target` times netted pay (the ratio falls with S).
+
+    Args:
+    - target (float): ratio of own-P&L pay to netted pay, e.g. 1.25
+    - n_pods (int): number of pods
+    - rho (float): correlation between every pair of pods' annual P&L
+    - bracket (tuple): interval of Sharpe ratios to search
+
+    Returns (float): the Sharpe ratio S solving pay_ratio(S) = target
+    """
+    return brentq(lambda s: pay_ratio(s, n_pods, rho) - target, *bracket)
+
+
+def pay_gap_table(sharpes, n_pods = 36, pay_rate = 0.15, pod_vol = 0.10):
+    """
+    Where the gap between own-P&L pay and netted pay comes from, for a list of pod Sharpe ratios.
+
+    Uses the identity sum_i max(X_i, 0) - max(sum_i X_i, 0) = sum_i max(-X_i, 0) - max(-sum_i X_i, 0):
+    the pay gap is the pay rate times the losing pods' losses that netting offsets against winners.
+    Amounts are expected annual values per $1 of platform capital (equal capital across pods).
+
+    Args:
+    - sharpes (list of float): annual Sharpe ratios S to evaluate
+    - n_pods (int): number of independent pods
+    - pay_rate (float): share of positive P&L paid out
+    - pod_vol (float): annual volatility of each pod's P&L
+
+    Returns (pd.DataFrame): one row per Sharpe ratio with loss probabilities, expected losses, the pay
+    gap and its decomposition, the gap as a share of gross P&L, and the investor's net return under each contract
+    """
+    rows = {}
+    for s in sharpes:
+        mu, sigma, sigma_platform = s * pod_vol, pod_vol, pod_vol / np.sqrt(n_pods)
+        own = pay_rate * expected_positive_part(mu, sigma)
+        netted = pay_rate * expected_positive_part(mu, sigma_platform)
+        #E[max(-X, 0)]: expected loss of one pod, and of the platform as a whole
+        pod_loss = expected_positive_part(-mu, sigma)
+        platform_loss = expected_positive_part(-mu, sigma_platform)
+        rows[s] = {"P(Pod Loss)": norm.cdf(-s),
+                   "P(Platform Loss)": norm.cdf(-np.sqrt(n_pods) * s),
+                   "Expected Pod Loss": pod_loss,
+                   "Expected Platform Loss": platform_loss,
+                   "Pay Gap": own - netted,
+                   "Pay Rate x Losses Netted Away": pay_rate * (pod_loss - platform_loss),
+                   "Pay Gap / Gross P&L": (own - netted) / mu if mu > 0 else np.nan,
+                   "Investor Net Return (Own)": mu - own,
+                   "Investor Net Return (Netted)": mu - netted}
+    table = pd.DataFrame(rows).T
+    table.index.name = "Pod Sharpe S"
+    return table
+
+
+###
+# Section 2: what the statements assume
+###
+def two_state_sharpe_table(means, high = 0.10, low = 0.00):
+    """
+    Annual Sharpe ratio implied by a stated mean return and a two-state swing ("high one year, low the next").
+
+    The swing sets the volatility under two readings: equally likely high and low years (population
+    standard deviation, |high - low| / 2) and a two-year sample of one high and one low year (sample
+    standard deviation, |high - low| / sqrt(2)). Sharpe ratios do not depend on leverage, so returns on
+    gross market value give the same Sharpe ratio as returns on capital.
+
+    Args:
+    - means (list of float): stated mean annual excess returns, e.g. [0.03, 0.04, 0.05]
+    - high (float): return in a good year
+    - low (float): return in a bad year
+
+    Returns (pd.DataFrame): one row per mean, with the implied Sharpe ratio under each volatility reading
+    """
+    vols = {"Equally Likely Years": abs(high - low) / 2, "Two-Year Sample": abs(high - low) / np.sqrt(2)}
+    table = pd.DataFrame({f"{name} (Vol = {vol:.2%})": {m: m / vol for m in means} for name, vol in vols.items()})
+    table.index.name = "Mean Return on GMV"
+    return table
+
+
+def scale_to_vol(rets, target_vol = 0.10, window = 36, ann = 12):
+    """
+    Hold each series at a target volatility using its trailing sample volatility.
+
+    The return in month t is multiplied by target_vol over the annualized sample standard deviation
+    of the `window` months through t-1, so the scaling uses only past data. Months without a full
+    window are dropped.
+
+    Args:
+    - rets (pd.DataFrame): monthly returns, one column per series
+    - target_vol (float): annualized volatility to target
+    - window (int): number of trailing months used to estimate volatility
+    - ann (int): periods per year used to annualize
+
+    Returns (pd.DataFrame, pd.DataFrame): scaled returns and the scaling factors, from the first month
+    with a full window
+    """
+    trailing_vol = rets.rolling(window).std().shift(1) * np.sqrt(ann)
+    factors = (target_vol / trailing_vol).dropna(how = "all")
+    return rets.loc[factors.index] * factors, factors
+
+
+def sharpe_ratios(rets, ann = 12):
+    """Annualized Sharpe ratio of each column: mean x ann over standard deviation x sqrt(ann)."""
+    return rets.mean() * ann / (rets.std() * np.sqrt(ann))
+
+
+def sharpe_se(sharpe, n_years):
+    """Standard error of an annual Sharpe ratio estimated from n_years of data, sqrt((1 + S^2 / 2) / N)."""
+    return np.sqrt((1 + sharpe ** 2 / 2) / n_years)
+
+
+def sharpe_distribution_table(rets, windows, benchmark, ann = 12):
+    """
+    Cross-sectional distribution of annualized Sharpe ratios in each window.
+
+    Args:
+    - rets (pd.DataFrame): monthly excess returns, one column per series
+    - windows (dict): {label: (first year, last year)}, each running from January to December
+    - benchmark (float): Sharpe ratio to compare against (share of series above it)
+    - ann (int): periods per year used to annualize
+
+    Returns (pd.DataFrame, pd.DataFrame): one row per window with the 10th, 50th and 90th percentiles,
+    the share above the benchmark, the number of years and the standard error at the median; and the
+    Sharpe ratio of every series in every window
+    """
+    sharpes = pd.DataFrame({label: sharpe_ratios(rets.loc[str(start):str(end)], ann)
+                            for label, (start, end) in windows.items()})
+    rows = {}
+    for label, (start, end) in windows.items():
+        s = sharpes[label]
+        n_years = len(rets.loc[str(start):str(end)]) / ann
+        rows[label] = {"10th Percentile": s.quantile(0.10),
+                       "Median": s.median(),
+                       "90th Percentile": s.quantile(0.90),
+                       f"Share Above S = {benchmark:.2f}": (s > benchmark).mean(),
+                       "Years (N)": n_years,
+                       "SE at Median": sharpe_se(s.median(), n_years)}
+    return pd.DataFrame(rows).T, sharpes
+
+
+def average_pairwise_corr(rets):
+    """Average correlation over all distinct pairs of columns (the off-diagonal mean of the correlation matrix)."""
+    corr = rets.corr().to_numpy()
+    n = len(corr)
+    return (corr.sum() - n) / (n * (n - 1))
+
+
+def pre_post_publication_sharpe(rets, publication_years, min_months = 60, ann = 12):
+    """
+    Sharpe ratio of each series before and after the publication of its study.
+
+    "Before" runs from the start of rets through December of the publication year; "after" starts the
+    following January, since each factor was public after its publication year. Series without a
+    publication year, or with fewer than min_months on either side, are dropped.
+
+    Args:
+    - rets (pd.DataFrame): monthly excess returns, one column per series
+    - publication_years (pd.Series): publication year of each series, indexed like rets.columns
+    - min_months (int): minimum number of months required before and after publication
+    - ann (int): periods per year used to annualize
+
+    Returns (pd.DataFrame): one row per series with its publication year, years and Sharpe ratio before
+    and after publication, and the change
+    """
+    rows = {}
+    for pod in rets.columns:
+        year = publication_years.get(pod)
+        if pd.isna(year):
+            continue
+        before = rets.loc[:str(int(year)), [pod]]
+        after = rets.loc[str(int(year) + 1):, [pod]]
+        if len(before) < min_months or len(after) < min_months:
+            continue
+        rows[pod] = {"Publication Year": int(year),
+                     "Years Before": len(before) / ann,
+                     "Years After": len(after) / ann,
+                     "Sharpe Before": sharpe_ratios(before, ann).iloc[0],
+                     "Sharpe After": sharpe_ratios(after, ann).iloc[0]}
+    table = pd.DataFrame(rows).T
+    table["Change"] = table["Sharpe After"] - table["Sharpe Before"]
+    return table
