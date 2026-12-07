@@ -335,3 +335,63 @@ def summarize_platform_pay(pod_returns, windows, target_vol, pay_rate = 0.15, hi
         }
 
     return pd.DataFrame.from_dict(rows, orient = "index").rename_axis("Window")
+
+
+###
+# Section 4: cutting pods
+###
+def cutting_results(pod_returns, scores, initial_roster, first_year, last_year, draws = 500, n_cut = 7, seed = 36704):
+    """
+    Paired simulation of the Section 4 removal rule against random cuts over one window.
+
+    Each December (except the last in the window), the rule removes the n_cut incumbents with the lowest
+    trailing score (ties broken by column order) and the control removes n_cut incumbents at random. Both
+    arms replace cuts from off-platform pods using the same random ordering of candidates.
+
+    Args:
+    - pod_returns (pd.DataFrame): monthly scaled returns, one column per pod (all 153)
+    - scores (pd.DataFrame): trailing score of each pod each month, aligned with pod_returns
+    - initial_roster (np.ndarray): column positions of the starting platform pods
+    - first_year (int): first calendar year of the window
+    - last_year (int): last calendar year of the window
+    - draws (int): number of paired draws
+    - n_cut (int): pods removed at each December decision
+    - seed (int): base seed; each window uses its own stream seeded by (seed, first_year)
+
+    Returns (dict): mean annual advantage of the rule over the control, removals per year, and the share
+    of draws in which the rule beats the control
+    """
+    rng = np.random.default_rng(np.random.SeedSequence([seed, first_year]))
+    window = pod_returns.loc[str(first_year):str(last_year)]
+    annual = window.groupby(window.index.year).sum().to_numpy()
+    december_scores = scores.loc[window.index[window.index.month == 12]].to_numpy()
+    n_pods = window.shape[1]
+    rows = np.arange(draws)[:, None]
+    rule = np.tile(initial_roster, (draws, 1))
+    control = rule.copy()
+    advantage = np.zeros(draws)
+    cuts = 0
+
+    for year, returns in enumerate(annual):
+        advantage += returns[rule].mean(axis = 1) - returns[control].mean(axis = 1)
+        score = december_scores[year]
+        if year == len(annual) - 1 or not np.isfinite(score).all():
+            continue
+
+        ranked = np.lexsort((rule, score[rule]), axis = 1)
+        random_cuts = rng.random(control.shape).argsort(axis = 1)
+        priorities = rng.random((draws, n_pods))
+        for roster, slots in ((rule, ranked[:, :n_cut]), (control, random_cuts[:, :n_cut])):
+            # December decisions are 12 months apart. Only this month's cuts are still barred.
+            eligible_order = priorities.copy()
+            eligible_order[rows, roster] = np.inf
+            replacements = eligible_order.argsort(axis = 1)[:, :n_cut]
+            roster[rows, slots] = replacements
+        cuts += n_cut
+
+    advantage *= 12 / len(window)
+    return {
+        "Mean annual advantage": advantage.mean(),
+        "Removals per year": cuts / len(annual),
+        "Rule wins": (advantage > 0).mean(),
+    }
