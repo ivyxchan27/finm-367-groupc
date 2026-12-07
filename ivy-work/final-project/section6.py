@@ -177,10 +177,15 @@ def gather_inputs(ns, names = None, file = None):
     came from the notebook or a Section 6 fallback, with the max |difference| from Section 6's own recompute.
     """
     names = {**DEFAULT_NAMES, **(names or {})}
-    get = lambda k: ns.get(names[k])
+    def get(k):
+        n = names[k]
+        if isinstance(n, (list, tuple)):   #several tables (e.g. Section 4's early and holdout results): stack them
+            parts = [ns[x] for x in n if isinstance(ns.get(x), (pd.DataFrame, pd.Series))]
+            return pd.concat([pd.DataFrame(x) for x in parts]) if parts else None
+        return ns.get(n)
     prov = []
     def note(key, source, check = ""):
-        prov.append({"Input": key, "Notebook Variable": names.get(key, "-"), "Source": source, "Check vs Section 6 Recompute": check})
+        prov.append({"Input": key, "Notebook Variable": ", ".join(names[key]) if isinstance(names.get(key), (list, tuple)) else names.get(key, "-"), "Source": source, "Check vs Section 6 Recompute": check})
     def diff_note(x):
         return "no overlap to compare" if x is None else f"max |diff| = {x:.2e}" + ("" if x < 1e-6 else "  <-- DIFFERS")
 
@@ -366,7 +371,85 @@ def pnl_persistence(scaled, start, end, pods = None, pay_rate = PAY_RATE):
 ###
 # 6.4 / 6.5 platform designs
 ###
-OFFER = {"name": "Offer", "pods": "platform", "teams": "pod", "hwm": False, "lev_window": 36, "lev_cap": None, "pay_rate": PAY_RATE}
+OFFER = {"name": "Offer", "pods": "platform", "teams": "pod", "hwm": False, "lev_window": 36, "lev_cap": None,
+         "pay_rate": PAY_RATE, "removal": False}
+
+#Section 4's removal rule (as declared in 4.1): each December, cut the 7 incumbents with the lowest trailing
+#120-month Sharpe ratio of scaled returns; replace from off-platform pods at random; 500 draws, seed 36704
+REMOVAL_RULE = {"lookback": 120, "n_cut": 7, "draws": 500, "seed": 36704}
+
+
+def removal_paths(scaled, initial_pods, start, end, lookback = 120, n_cut = 7, draws = 500, seed = 36704):
+    """
+    Monthly returns of each platform slot under the Section 4 removal rule, one panel per random draw.
+
+    Mirrors projectutils.cutting_results: the window starts with initial_pods; each December except the last,
+    if every pod has a full trailing record, the n_cut incumbents with the lowest trailing `lookback`-month Sharpe
+    ratio are cut (ties by column order) and replaced by off-platform pods in a random order, holding from January.
+
+    Returns (np.ndarray, pd.DatetimeIndex): returns of shape (draws, months, slots), and the months
+    """
+    window = scaled.loc[str(start):str(end)]
+    cols = list(scaled.columns)
+    R = window.to_numpy()
+    trailing = scaled.rolling(lookback)
+    score = (trailing.mean() / trailing.std()).reindex(window.index).to_numpy()
+    rng = np.random.default_rng(np.random.SeedSequence([seed, start]))
+    roster = np.tile([cols.index(p) for p in initial_pods], (draws, 1))
+    rows = np.arange(draws)[:, None]
+    out = np.empty((draws, len(window), roster.shape[1]))
+    years = window.index.year
+    last_year = years.max()
+    for y in np.unique(years):
+        m = np.where(years == y)[0]
+        out[:, m, :] = R[m][:, roster].transpose(1, 0, 2)
+        sc = score[m[-1]]
+        if y == last_year or not np.isfinite(sc).all():
+            continue
+        cut = np.lexsort((roster, sc[roster]), axis = 1)[:, :n_cut]
+        priority = rng.random((draws, len(cols)))
+        priority[rows, roster] = np.inf
+        roster[rows, cut] = priority.argsort(axis = 1)[:, :n_cut]
+    return out, window.index
+
+
+def _design_paths(d, S6, start, end):
+    """Slot returns over the window (one DataFrame per draw) and the unlevered history used to set leverage."""
+    pods = S6.platform_pods if d["pods"] == "platform" else (list(S6.scaled_pods.columns) if d["pods"] == "all" else list(d["pods"]))
+    if not d["removal"]:
+        scaled = S6.scaled_pods[pods]
+        return [(scaled.loc[str(start):str(end)], scaled.mean(axis = 1))], len(pods)
+    if len(pods) == S6.scaled_pods.shape[1]:
+        raise ValueError("a removal rule needs off-platform pods to replace from")
+    if not (isinstance(d["teams"], str) and d["teams"] in ("pod", "platform")):
+        raise ValueError("with a removal rule, pay teams must be 'pod' (each slot) or 'platform'")
+    rule = {**REMOVAL_RULE, **(d["removal"] if isinstance(d["removal"], dict) else {})}
+    panels, dates = removal_paths(S6.scaled_pods, pods, start, end, **rule)
+    #before the window the platform holds its starting pods, so leverage has a 36-month history at the start
+    warmup = S6.scaled_pods[pods].loc[:str(start - 1)].mean(axis = 1)
+    paths = []
+    for k in range(panels.shape[0]):
+        slots = pd.DataFrame(panels[k], index = dates, columns = [f"slot {i}" for i in range(panels.shape[2])])
+        paths.append((slots, pd.concat([warmup, slots.mean(axis = 1)])))
+    return paths, len(pods)
+
+
+def _evaluate_path(slots, unlev, d, S6, start, end):
+    L = rolling_leverage(unlev, window = d["lev_window"], cap = d["lev_cap"])
+    lev = (L * unlev.reindex(L.index)).loc[str(start):str(end)]
+    dd, _ = drawdown_stats(lev)
+    ws = window_stats(slots, start, end, d["teams"], d["hwm"], pay_rate = d["pay_rate"], descriptions = S6.descriptions)
+    mkt = S6.market["Mkt-RF"].reindex(lev.index)
+    return {"Net Return at 10% Vol": ws["Net Return at 10% Vol"],
+            "Gross Sharpe": ws["Gross Sharpe"],
+            "Pay / Gross P&L": ws["Pay / Gross P&L"],
+            "Largest Drawdown (Levered, Before Pay)": dd["Largest Drawdown"],
+            "DD Peak": dd["Peak"], "DD Trough": dd["Trough"], "DD Recovery": dd["Recovery"],
+            "Levered Vol": lev.std() * np.sqrt(ANN),
+            "Worst Month": lev.min(),
+            "Avg Leverage": L.loc[lev.index].mean(),
+            "Max Leverage": L.loc[lev.index].max(),
+            "Beta to Mkt-RF": np.polyfit(mkt.to_numpy(), lev.to_numpy(), 1)[0]}, lev
 
 
 def run_design(design, S6, start = 2005, end = 2025):
@@ -374,29 +457,25 @@ def run_design(design, S6, start = 2005, end = 2025):
     Investor net return at 10% platform vol and the levered platform's record (before pay) for one design.
 
     design keys (missing ones default to the offer): pods ('platform', 'all' or a list), teams ('pod', 'platform',
-    'theme' or a Series), hwm, lev_window, lev_cap, pay_rate.
+    'theme' or a Series), hwm, lev_window, lev_cap, pay_rate, removal (False, True for the Section 4 rule, or a dict
+    overriding REMOVAL_RULE). With a removal rule the figures are means over the random replacement draws; the
+    drawdown is the median draw's (its dates shown), with its 10th-90th percentile range.
     """
     d = {**OFFER, **design}
-    pods = S6.platform_pods if d["pods"] == "platform" else (list(S6.scaled_pods.columns) if d["pods"] == "all" else list(d["pods"]))
-    scaled = S6.scaled_pods[pods]
-    unlev = scaled.mean(axis = 1)
-    L = rolling_leverage(unlev, window = d["lev_window"], cap = d["lev_cap"])
-    lev = (L * unlev.reindex(L.index)).loc[str(start):str(end)]
-    dd, _ = drawdown_stats(lev)
-    ws = window_stats(scaled, start, end, d["teams"], d["hwm"], pay_rate = d["pay_rate"], descriptions = S6.descriptions)
-    mkt = S6.market["Mkt-RF"].reindex(lev.index)
-    beta = np.polyfit(mkt.to_numpy(), lev.to_numpy(), 1)[0]
-    return pd.Series({"Pods": len(pods),
-                      "Net Return at 10% Vol": ws["Net Return at 10% Vol"],
-                      "Gross Sharpe": ws["Gross Sharpe"],
-                      "Pay / Gross P&L": ws["Pay / Gross P&L"],
-                      "Largest Drawdown (Levered, Before Pay)": dd["Largest Drawdown"],
-                      "DD Peak": dd["Peak"], "DD Trough": dd["Trough"], "DD Recovery": dd["Recovery"],
-                      "Levered Vol": lev.std() * np.sqrt(ANN),
-                      "Worst Month": lev.min(),
-                      "Avg Leverage": L.loc[lev.index].mean(),
-                      "Max Leverage": L.loc[lev.index].max(),
-                      "Beta to Mkt-RF": beta}, name = d["name"])
+    paths, n_pods = _design_paths(d, S6, start, end)
+    stats = pd.DataFrame([_evaluate_path(slots, unlev, d, S6, start, end)[0] for slots, unlev in paths])
+    dd = stats["Largest Drawdown (Levered, Before Pay)"]
+    median_draw = (dd - dd.median()).abs().idxmin()
+    row = stats.loc[median_draw].copy()
+    for c in ["Net Return at 10% Vol", "Gross Sharpe", "Pay / Gross P&L", "Levered Vol", "Worst Month", "Avg Leverage", "Beta to Mkt-RF"]:
+        row[c] = stats[c].mean()
+    row["Max Leverage"] = stats["Max Leverage"].max()
+    row["Largest Drawdown (Levered, Before Pay)"] = dd.median()
+    out = pd.Series({"Pods": n_pods, "Draws": len(stats), **row.to_dict(),
+                     "Drawdown 10th Pct": dd.quantile(0.10), "Drawdown 90th Pct": dd.quantile(0.90),
+                     "Net Return 10th Pct": stats["Net Return at 10% Vol"].quantile(0.10),
+                     "Net Return 90th Pct": stats["Net Return at 10% Vol"].quantile(0.90)}, name = d["name"])
+    return out
 
 
 def design_table(designs, S6, start = 2005, end = 2025):
@@ -405,12 +484,12 @@ def design_table(designs, S6, start = 2005, end = 2025):
 
 
 def levered_path(design, S6, start = 2005, end = 2025):
-    """Monthly levered return (before pay) of a design over the window, for plotting."""
+    """Monthly levered return (before pay) of a design over the window, for plotting (median-drawdown draw if random)."""
     d = {**OFFER, **design}
-    pods = S6.platform_pods if d["pods"] == "platform" else (list(S6.scaled_pods.columns) if d["pods"] == "all" else list(d["pods"]))
-    unlev = S6.scaled_pods[pods].mean(axis = 1)
-    L = rolling_leverage(unlev, window = d["lev_window"], cap = d["lev_cap"])
-    return (L * unlev.reindex(L.index)).loc[str(start):str(end)].rename(d["name"])
+    paths, _ = _design_paths(d, S6, start, end)
+    results = [_evaluate_path(slots, unlev, d, S6, start, end) for slots, unlev in paths]
+    dds = pd.Series([r[0]["Largest Drawdown (Levered, Before Pay)"] for r in results])
+    return results[(dds - dds.median()).abs().idxmin()][1].rename(d["name"])
 
 
 ###
