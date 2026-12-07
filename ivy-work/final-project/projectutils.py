@@ -42,12 +42,12 @@ def expected_pay(sharpe, n_pods = 36, pay_rate = 0.15, pod_vol = 0.10):
     own = pay_rate * expected_positive_part(mu, sigma)
     #netted: the platform's P&L (average of pods) is N(mu, sigma^2 / n_pods)
     netted = pay_rate * expected_positive_part(mu, sigma / np.sqrt(n_pods))
-    return pd.Series({"Expected Gross P&L": mu,
+    return pd.Series({"E[Gross P&L]": mu,
                       "Own-P&L Pay": own,
                       "Netted Pay": netted,
                       "Own / Netted": own / netted,
-                      "Own Pay / Gross P&L": own / mu,
-                      "Netted Pay / Gross P&L": netted / mu})
+                      "Own Pay / E[Gross P&L]": own / mu,
+                      "Netted Pay / E[Gross P&L]": netted / mu})
 
 
 def expected_pay_table(sharpes, n_pods = 36, pay_rate = 0.15, pod_vol = 0.10):
@@ -129,15 +129,16 @@ def pay_gap_table(sharpes, n_pods = 36, pay_rate = 0.15, pod_vol = 0.10):
         #E[max(-X, 0)]: expected loss of one pod, and of the platform as a whole
         pod_loss = expected_positive_part(-mu, sigma)
         platform_loss = expected_positive_part(-mu, sigma_platform)
-        rows[s] = {"P(Pod Loss)": norm.cdf(-s),
+        rows[s] = {"E[Gross P&L]": mu,
+                   "P(Pod Loss)": norm.cdf(-s),
                    "P(Platform Loss)": norm.cdf(-np.sqrt(n_pods) * s),
-                   "Expected Pod Loss": pod_loss,
-                   "Expected Platform Loss": platform_loss,
-                   "Pay Gap": own - netted,
-                   "Pay Rate x Losses Netted Away": pay_rate * (pod_loss - platform_loss),
-                   "Pay Gap / Gross P&L": (own - netted) / mu if mu > 0 else np.nan,
-                   "Investor Net Return (Own)": mu - own,
-                   "Investor Net Return (Netted)": mu - netted}
+                   "E[Pod Loss]": pod_loss,
+                   "E[Platform Loss]": platform_loss,
+                   "E[Losses Netted Away]": pod_loss - platform_loss,
+                   "E[Pay Gap]": own - netted,
+                   "Pay Gap / E[Gross P&L]": (own - netted) / mu if mu > 0 else np.nan,
+                   "E[Net Return (Own)]": mu - own,
+                   "E[Net Return (Netted)]": mu - netted}
     table = pd.DataFrame(rows).T
     table.index.name = "Pod Sharpe S"
     return table
@@ -162,9 +163,9 @@ def two_state_sharpe_table(means, high = 0.10, low = 0.00):
 
     Returns (pd.DataFrame): one row per mean, with the implied Sharpe ratio under each volatility reading
     """
-    vols = {"Equally Likely Years": abs(high - low) / 2, "Two-Year Sample": abs(high - low) / np.sqrt(2)}
-    table = pd.DataFrame({f"{name} (Vol = {vol:.2%})": {m: m / vol for m in means} for name, vol in vols.items()})
-    table.index.name = "Mean Return on GMV"
+    vols = {"Sharpe (Population Vol": abs(high - low) / 2, "Sharpe (Sample Vol": abs(high - low) / np.sqrt(2)}
+    table = pd.DataFrame({f"{name} = {vol:.2%})": {m: m / vol for m in means} for name, vol in vols.items()})
+    table.index.name = "Expected Return on GMV"
     return table
 
 
@@ -223,7 +224,7 @@ def sharpe_distribution_table(rets, windows, benchmark, ann = 12):
         rows[label] = {"10th Percentile": s.quantile(0.10),
                        "Median": s.median(),
                        "90th Percentile": s.quantile(0.90),
-                       f"Share Above S = {benchmark:.2f}": (s > benchmark).mean(),
+                       f"Share Above S* = {benchmark:.2f}": (s > benchmark).mean(),
                        "Years (N)": n_years,
                        "SE at Median": sharpe_se(s.median(), n_years)}
     return pd.DataFrame(rows).T, sharpes
@@ -270,3 +271,67 @@ def pre_post_publication_sharpe(rets, publication_years, min_months = 60, ann = 
     table = pd.DataFrame(rows).T
     table["Change"] = table["Sharpe After"] - table["Sharpe Before"]
     return table
+
+
+###
+# Section 3: pay on the historical platform
+###
+def fee_eligible_pnl(annual_pnl, high_water_mark):
+    """
+    Calendar-year P&L that pay is charged on, for each series.
+
+    Without a high-water mark, pay is charged on each year's positive P&L. With one, pay is charged only
+    on the amount by which cumulative P&L rises above its previous year-end high (floored at zero).
+
+    Args:
+    - annual_pnl (pd.Series or pd.DataFrame): calendar-year P&L, one column per series
+    - high_water_mark (bool): whether pay is charged only above the previous year-end high
+
+    Returns (pd.Series or pd.DataFrame): P&L eligible for pay each year, shaped like annual_pnl
+    """
+    if not high_water_mark:
+        return annual_pnl.clip(lower = 0)
+
+    year_end_high = annual_pnl.cumsum().cummax().clip(lower = 0)
+    return year_end_high - year_end_high.shift(1, fill_value = 0)
+
+
+def summarize_platform_pay(pod_returns, windows, target_vol, pay_rate = 0.15, high_water_mark = False):
+    """
+    Compare own-P&L pay and netted pay on an equal-capital platform over each window.
+
+    Args:
+    - pod_returns (pd.DataFrame): monthly excess returns, one column per pod
+    - windows (dict): label -> (start year, end year)
+    - target_vol (float): annual platform volatility that net returns are scaled to
+    - pay_rate (float): share of eligible P&L paid out
+    - high_water_mark (bool): whether pay is charged only above the previous year-end high
+
+    Returns (pd.DataFrame): one row per window with the gross Sharpe ratio, each pay as a share of gross
+    P&L, their ratio, and the annualized net return under each contract at target_vol
+    """
+    rows = {}
+    for label, (start, end) in windows.items():
+        monthly = pod_returns.loc[str(start):str(end)]
+        # Weight each pod's P&L by its share of investor capital.
+        pod_pnl = monthly.groupby(monthly.index.year).sum() / monthly.shape[1]
+        platform_pnl = pod_pnl.sum(axis = 1)
+        gross_pnl = platform_pnl.sum()
+
+        own_pay = pay_rate * fee_eligible_pnl(pod_pnl, high_water_mark).sum().sum()
+        netted_pay = pay_rate * fee_eligible_pnl(platform_pnl, high_water_mark).sum()
+        own_share = own_pay / gross_pnl
+        netted_share = netted_pay / gross_pnl
+
+        gross_sharpe = sharpe_ratios(monthly.mean(axis = 1))
+        gross_return_at_target = target_vol * gross_sharpe
+        rows[label] = {
+            "Gross Sharpe": gross_sharpe,
+            "Own pay / gross P&L": own_share,
+            "Netted pay / gross P&L": netted_share,
+            "Own pay / netted pay": own_pay / netted_pay,
+            "Net return (own P&L)": gross_return_at_target * (1 - own_share),
+            "Net return (netted)": gross_return_at_target * (1 - netted_share),
+        }
+
+    return pd.DataFrame.from_dict(rows, orient = "index").rename_axis("Window")
